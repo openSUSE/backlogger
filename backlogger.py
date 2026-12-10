@@ -260,6 +260,10 @@ def make_github_search_url(repos, stale_days=0):
     return "https://github.com/pulls?q=" + quote(" ".join(query_parts))
 
 
+class RateLimitError(requests.HTTPError):
+    """An exhausted GitHub rate limit, whose message is the detail to report."""
+
+
 def rate_limit_error(response):
     if response.status_code != 403:
         return None
@@ -292,7 +296,7 @@ def fetch_github_prs(repos):
         r = http_request("GET", url, body=None, headers=headers)
         limit_error = rate_limit_error(r)
         if limit_error:
-            raise requests.HTTPError(limit_error, response=r)
+            raise RateLimitError(limit_error)
         r.raise_for_status()
         res_json = r.json()
         items = res_json.get("items", [])
@@ -321,6 +325,8 @@ def is_transport_error(error):
 
 
 def error_detail(error):
+    if isinstance(error, RateLimitError):
+        return str(error)
     if isinstance(error, requests.HTTPError) and error.response is not None:
         return f"HTTPError {error.response.status_code}"
     return (

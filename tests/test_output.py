@@ -274,13 +274,35 @@ class TestOutput(unittest.TestCase):
             status_code=403,
             headers={"x-ratelimit-remaining": "0", "x-ratelimit-reset": str(reset)},
         )
-        with self.assertRaises(requests.HTTPError) as cm:
-            backlogger.fetch_github_prs(["os-autoinst/openQA"])
-        self.assertEqual(
-            str(cm.exception),
+        expected = (
             "GitHub API rate limit exhausted, resets at "
-            f"{datetime.fromtimestamp(reset, UTC).isoformat()}",
+            f"{datetime.fromtimestamp(reset, UTC).isoformat()}"
         )
+        good, issue_count, details_md, query_error = backlogger.check_backlog(
+            self._stale_prs_conf()
+        )
+        _, err = self.capsys.readouterr()
+        self.assertEqual(err, f"Error querying backlog Stale PRs: {expected}\n")
+        self.assertFalse(good)
+        self.assertIsNone(issue_count)
+        self.assertIn(f"**Error querying backlog Stale PRs**: {expected}", details_md)
+        self.assertEqual(query_error, expected)
+
+    @patch("backlogger.http_request")
+    def test_github_forbidden_with_quota_left_is_not_a_rate_limit(
+        self, mock_http_request
+    ):
+        response = MagicMock(status_code=403, headers={"x-ratelimit-remaining": "17"})
+        response.raise_for_status.side_effect = requests.HTTPError(
+            "403 Client Error: for url: https://api.github.com/search/issues",
+            response=response,
+        )
+        mock_http_request.return_value = response
+        good, _, _, query_error = backlogger.check_backlog(self._stale_prs_conf())
+        _, err = self.capsys.readouterr()
+        self.assertFalse(good)
+        self.assertEqual(err, "Error querying backlog Stale PRs: HTTPError 403\n")
+        self.assertEqual(query_error, "HTTPError 403")
 
     @patch("backlogger.http_request")
     def test_github_fetch_succeeds_when_rate_limit_is_spent(self, mock_http_request):
