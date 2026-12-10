@@ -63,7 +63,9 @@ def initialize_dashboard_markdown_file(data):
 
 
 REQUEST_TIMEOUT_SECONDS = 30
+HTTP_ATTEMPTS = 7
 JSON_HEADERS = {"Content-Type": "application/json"}
+_sessions = {}
 QUERY_ERRORS = (
     requests.RequestException,
     KeyError,
@@ -73,23 +75,32 @@ QUERY_ERRORS = (
 )
 
 
-def http_request(method, url, body, headers, attempts=7):
-    retries = Retry(
-        total=attempts,
-        backoff_factor=2,
-        status_forcelist=[429, 500, 502, 503, 504],
-        allowed_methods=["GET"],
-    )
-    with requests.Session() as session:
+def http_session(attempts=HTTP_ATTEMPTS):
+    if attempts not in _sessions:
+        retries = Retry(
+            total=attempts,
+            backoff_factor=2,
+            status_forcelist=[500, 502, 503, 504],
+            allowed_methods=["GET"],
+            # 429 is a retry-after status, so only this flag keeps it out of
+            # retries; a 5xx response then loses its Retry-After as well.
+            respect_retry_after_header=False,
+        )
+        session = requests.Session()
         for scheme in ("http://", "https://"):
             session.mount(scheme, HTTPAdapter(max_retries=retries))
-        return session.request(
-            method,
-            url,
-            data=body,
-            headers=headers,
-            timeout=REQUEST_TIMEOUT_SECONDS,
-        )
+        _sessions[attempts] = session
+    return _sessions[attempts]
+
+
+def http_request(method, url, body, headers, attempts=HTTP_ATTEMPTS):
+    return http_session(attempts).request(
+        method,
+        url,
+        data=body,
+        headers=headers,
+        timeout=REQUEST_TIMEOUT_SECONDS,
+    )
 
 
 def json_rest(method, url, rest=None):
@@ -252,6 +263,30 @@ def make_github_search_url(repos, stale_days=0):
     return "https://github.com/pulls?q=" + quote(" ".join(query_parts))
 
 
+class RateLimitError(requests.HTTPError):
+    """An exhausted GitHub rate limit, whose message is the detail to report."""
+
+
+def rate_limit_message(response):
+    if response.status_code not in (403, 429):
+        return None
+    headers = response.headers
+    retry_after = headers.get("retry-after", "")
+    remaining_spent = headers.get("x-ratelimit-remaining") == "0"
+    if response.status_code == 403 and not (remaining_spent or retry_after):
+        return None
+    reset = headers.get("x-ratelimit-reset", "")
+    if retry_after.isdigit():
+        resets_at = (
+            datetime.now(UTC) + timedelta(seconds=int(retry_after))
+        ).isoformat()
+    elif reset.isdigit():
+        resets_at = datetime.fromtimestamp(int(reset), UTC).isoformat()
+    else:
+        resets_at = "an unknown time"
+    return f"GitHub API rate limit exhausted, resets at {resets_at}"
+
+
 def fetch_github_prs(repos):
     from urllib.parse import quote
 
@@ -269,6 +304,9 @@ def fetch_github_prs(repos):
     while True:
         url = f"https://api.github.com/search/issues?q={quote(q)}&per_page=100&page={page}"
         r = http_request("GET", url, body=None, headers=headers)
+        limit_message = rate_limit_message(r)
+        if limit_message:
+            raise RateLimitError(limit_message)
         r.raise_for_status()
         res_json = r.json()
         items = res_json.get("items", [])
@@ -297,6 +335,8 @@ def is_transport_error(error):
 
 
 def error_detail(error):
+    if isinstance(error, RateLimitError):
+        return str(error)
     if isinstance(error, requests.HTTPError) and error.response is not None:
         return f"HTTPError {error.response.status_code}"
     return (

@@ -267,6 +267,129 @@ class TestOutput(unittest.TestCase):
         conf.update(kwargs)
         return conf
 
+    @patch("backlogger.http_request")
+    def test_github_rate_limit_is_reported(self, mock_http_request):
+        reset = 1763827200
+        reset_at = datetime.fromtimestamp(reset, UTC).isoformat()
+        cases = [
+            {
+                "desc": "a 403 with nothing remaining reports the reset",
+                "status": 403,
+                "headers": {
+                    "x-ratelimit-remaining": "0",
+                    "x-ratelimit-reset": str(reset),
+                },
+                "resets_at": reset_at,
+            },
+            {
+                "desc": "a 429 reports the reset without a remaining count",
+                "status": 429,
+                "headers": {"x-ratelimit-reset": str(reset)},
+                "resets_at": reset_at,
+            },
+            {
+                "desc": "a 403 that spent its quota and sends a retry-after",
+                "status": 403,
+                "headers": {
+                    "x-ratelimit-remaining": "0",
+                    "x-ratelimit-reset": str(reset),
+                    "retry-after": "60",
+                },
+                "retry_after": 60,
+            },
+            {
+                "desc": "a 429 without any header is reported as unknown",
+                "status": 429,
+                "headers": {},
+                "resets_at": "an unknown time",
+            },
+            {
+                "desc": "a 403 secondary limit reports its retry-after",
+                "status": 403,
+                "headers": {"x-ratelimit-remaining": "17", "retry-after": "60"},
+                "retry_after": 60,
+            },
+            {
+                "desc": "a retry-after wins over a primary reset",
+                "status": 429,
+                "headers": {
+                    "x-ratelimit-reset": str(reset),
+                    "retry-after": "60",
+                },
+                "retry_after": 60,
+            },
+            {
+                "desc": "a reset that is not a timestamp is reported as unknown",
+                "status": 403,
+                "headers": {
+                    "x-ratelimit-remaining": "0",
+                    "x-ratelimit-reset": "soon",
+                },
+                "resets_at": "an unknown time",
+            },
+        ]
+        for case in cases:
+            with self.subTest(case["desc"]):
+                mock_http_request.return_value = MagicMock(
+                    status_code=case["status"], headers=case["headers"]
+                )
+                before = datetime.now(UTC)
+                good, issue_count, details_md, query_error = backlogger.check_backlog(
+                    self._stale_prs_conf()
+                )
+                _, err = self.capsys.readouterr()
+                self.assertFalse(good)
+                self.assertIsNone(issue_count)
+                if "retry_after" in case:
+                    resets_at = datetime.fromisoformat(query_error.rsplit(" ", 1)[-1])
+                    self.assertGreaterEqual(
+                        resets_at, before + timedelta(seconds=case["retry_after"] - 5)
+                    )
+                    self.assertLessEqual(
+                        resets_at,
+                        datetime.now(UTC) + timedelta(seconds=case["retry_after"]),
+                    )
+                    expected = (
+                        "GitHub API rate limit exhausted, resets at "
+                        f"{resets_at.isoformat()}"
+                    )
+                else:
+                    expected = (
+                        "GitHub API rate limit exhausted, resets at "
+                        f"{case['resets_at']}"
+                    )
+                self.assertEqual(err, f"Error querying backlog Stale PRs: {expected}\n")
+                self.assertIn(
+                    f"**Error querying backlog Stale PRs**: {expected}", details_md
+                )
+                self.assertEqual(query_error, expected)
+
+    @patch("backlogger.http_request")
+    def test_github_forbidden_with_quota_left_is_not_a_rate_limit(
+        self, mock_http_request
+    ):
+        response = MagicMock(status_code=403, headers={"x-ratelimit-remaining": "17"})
+        response.raise_for_status.side_effect = requests.HTTPError(
+            "403 Client Error: for url: https://api.github.com/search/issues",
+            response=response,
+        )
+        mock_http_request.return_value = response
+        good, _, _, query_error = backlogger.check_backlog(self._stale_prs_conf())
+        _, err = self.capsys.readouterr()
+        self.assertFalse(good)
+        self.assertEqual(err, "Error querying backlog Stale PRs: HTTPError 403\n")
+        self.assertEqual(query_error, "HTTPError 403")
+
+    @patch("backlogger.http_request")
+    def test_github_fetch_succeeds_when_rate_limit_is_spent(self, mock_http_request):
+        response = mock_http_request.return_value
+        response.status_code = 200
+        response.headers = {"x-ratelimit-remaining": "0"}
+        response.json.return_value = {"items": [{"html_url": "u"}], "total_count": 1}
+        self.assertEqual(
+            backlogger.fetch_github_prs(["os-autoinst/openQA"]), [{"html_url": "u"}]
+        )
+
     @patch("backlogger.fetch_github_prs")
     def test_github_fetch_failure_is_reported(self, mock_fetch):
         mock_fetch.side_effect = requests.ConnectionError("github timeout")
@@ -710,27 +833,52 @@ class TestOutput(unittest.TestCase):
 
     @patch("backlogger.requests.Session")
     def test_http_request_passes_timeout(self, mock_session):
-        session = mock_session.return_value.__enter__.return_value
-        backlogger.http_request(
-            "GET", "https://example.com/issues.json", body=None, headers={}
-        )
+        session = mock_session.return_value
+        with patch.object(backlogger, "_sessions", {}):
+            backlogger.http_request(
+                "GET", "https://example.com/issues.json", body=None, headers={}
+            )
         self.assertEqual(
             session.request.call_args.kwargs["timeout"],
             backlogger.REQUEST_TIMEOUT_SECONDS,
         )
 
     @patch("backlogger.requests.Session")
-    def test_http_request_retries_status_errors_only_for_get(self, mock_session):
-        session = mock_session.return_value.__enter__.return_value
-        backlogger.http_request(
-            "PUT", "https://example.com/issues/1.json", body="{}", headers={}
+    def test_http_request_reuses_one_session(self, mock_session):
+        with patch.object(backlogger, "_sessions", {}):
+            backlogger.http_request(
+                "GET", "https://example.com/one", body=None, headers={}
+            )
+            backlogger.http_request(
+                "GET", "https://example.com/two", body=None, headers={}
+            )
+            backlogger.http_request(
+                "POST", "https://example.com/hook", body="{}", headers={}, attempts=2
+            )
+        self.assertEqual(mock_session.call_count, 2)
+        self.assertEqual(
+            [
+                mount.args[1].max_retries.total
+                for mount in mock_session.return_value.mount.call_args_list[::2]
+            ],
+            [backlogger.HTTP_ATTEMPTS, 2],
         )
+
+    @patch("backlogger.requests.Session")
+    def test_http_request_retries_status_errors_only_for_get(self, mock_session):
+        session = mock_session.return_value
+        with patch.object(backlogger, "_sessions", {}):
+            backlogger.http_request(
+                "PUT", "https://example.com/issues/1.json", body="{}", headers={}
+            )
         mounted = session.mount.call_args_list
         self.assertEqual([c.args[0] for c in mounted], ["http://", "https://"])
         for c in mounted:
             retries = c.args[1].max_retries
             self.assertFalse(retries.is_retry("PUT", 503))
             self.assertTrue(retries.is_retry("GET", 503))
+            self.assertFalse(retries.is_retry("GET", 429))
+            self.assertFalse(retries.is_retry("GET", 429, has_retry_after=True))
 
     def test_check_render(self):
         leaked = (
