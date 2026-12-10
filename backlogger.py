@@ -80,8 +80,11 @@ def http_session(attempts=HTTP_ATTEMPTS):
         retries = Retry(
             total=attempts,
             backoff_factor=2,
-            status_forcelist=[429, 500, 502, 503, 504],
+            status_forcelist=[500, 502, 503, 504],
             allowed_methods=["GET"],
+            # 429 is a retry-after status, so only this flag keeps it out of
+            # retries; a 5xx response then loses its Retry-After as well.
+            respect_retry_after_header=False,
         )
         session = requests.Session()
         for scheme in ("http://", "https://"):
@@ -264,13 +267,20 @@ class RateLimitError(requests.HTTPError):
     """An exhausted GitHub rate limit, whose message is the detail to report."""
 
 
-def rate_limit_error(response):
-    if response.status_code != 403:
+def rate_limit_message(response):
+    if response.status_code not in (403, 429):
         return None
-    if response.headers.get("x-ratelimit-remaining") != "0":
+    headers = response.headers
+    retry_after = headers.get("retry-after", "")
+    remaining_spent = headers.get("x-ratelimit-remaining") == "0"
+    if response.status_code == 403 and not (remaining_spent or retry_after):
         return None
-    reset = response.headers.get("x-ratelimit-reset", "")
-    if reset.isdigit():
+    reset = headers.get("x-ratelimit-reset", "")
+    if retry_after.isdigit():
+        resets_at = (
+            datetime.now(UTC) + timedelta(seconds=int(retry_after))
+        ).isoformat()
+    elif reset.isdigit():
         resets_at = datetime.fromtimestamp(int(reset), UTC).isoformat()
     else:
         resets_at = "an unknown time"
@@ -294,9 +304,9 @@ def fetch_github_prs(repos):
     while True:
         url = f"https://api.github.com/search/issues?q={quote(q)}&per_page=100&page={page}"
         r = http_request("GET", url, body=None, headers=headers)
-        limit_error = rate_limit_error(r)
-        if limit_error:
-            raise RateLimitError(limit_error)
+        limit_message = rate_limit_message(r)
+        if limit_message:
+            raise RateLimitError(limit_message)
         r.raise_for_status()
         res_json = r.json()
         items = res_json.get("items", [])
