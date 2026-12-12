@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qs, urlparse
 
 import pytest
 import requests
@@ -338,6 +339,32 @@ class TestOutput(unittest.TestCase):
         self.assertEqual(rows[0][3], "&#x1F534;")
         self.assertEqual(len(details_md_blocks), 1)
         self.assertIn("Show breakdown for: Stale PRs", details_md_blocks[0])
+
+    def _github_search_q(self, *args, **kwargs):
+        url = backlogger.make_github_search_url(*args, **kwargs)
+        return parse_qs(urlparse(url).query)["q"][0]
+
+    def test_github_search_url_targets_search_pullrequests(self):
+        repos = ["os-autoinst/openQA", "os-autoinst/os-autoinst"]
+        parsed = urlparse(backlogger.make_github_search_url(repos))
+        self.assertEqual(parsed.scheme, "https")
+        self.assertEqual(parsed.netloc, "github.com")
+        self.assertEqual(parsed.path, "/search")
+        self.assertIn("type=pullrequests", parsed.query)
+        q = parse_qs(parsed.query)["q"][0]
+        self.assertTrue(q.startswith("is:pr is:open "))
+        for repo in repos:
+            self.assertEqual(q.split().count(f"repo:{repo}"), 1)
+
+    def test_github_search_url_stale_boundary_includes_cutoff_day(self):
+        now = datetime(2026, 12, 12, 10, 0, tzinfo=UTC)
+        repos = ["os-autoinst/openQA"]
+        self.assertIn("updated:<2026-12-06", self._github_search_q(repos, 7, now=now))
+        self.assertIn(
+            "updated:<2026-12-07",
+            self._github_search_q(repos, 7, now=now + timedelta(days=1)),
+        )
+        self.assertNotIn("updated:", self._github_search_q(repos))
 
     @unittest.skipUnless(
         shutil.which("gs") and shutil.which("magick"),
