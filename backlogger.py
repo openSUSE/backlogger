@@ -238,18 +238,25 @@ def reminder_exists(poo, journals, state):
     return False
 
 
-def make_github_search_url(repos, stale_days=0):
+def make_github_search_url(repos, stale_days=0, now=None):
     from urllib.parse import quote
 
     query_parts = ["is:pr", "is:open"]
     for repo in repos:
         query_parts.append(f"repo:{repo}")
     if stale_days > 0:
-        stale_date = (
-            datetime.now(UTC).replace(tzinfo=None) - timedelta(days=stale_days)
-        ).strftime("%Y-%m-%d")
+        now = datetime.now(UTC) if now is None else now
+        # The count uses whole days, the search compares dates, not instants:
+        # include the cutoff day so a PR updated exactly stale_days ago is listed.
+        stale_date = (now - timedelta(days=stale_days) + timedelta(days=1)).strftime(
+            "%Y-%m-%d"
+        )
         query_parts.append(f"updated:<{stale_date}")
-    return "https://github.com/pulls?q=" + quote(" ".join(query_parts))
+    return (
+        "https://github.com/search?q="
+        + quote(" ".join(query_parts))
+        + "&type=pullrequests"
+    )
 
 
 def fetch_github_prs(repos):
