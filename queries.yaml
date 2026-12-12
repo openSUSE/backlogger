@@ -21,3 +21,17 @@ queries:
     min: 1
   - title: Closed yesterday
     query: query_id=773
+  # The only GitHub entry of the example config: it demonstrates exclude_drafts,
+  # the label filters and links, so the demo dashboard and this PR's preview
+  # show a multi-repository click-through and two drill-downs next to it.
+  - title: Stale PRs in the QE tooling (example)
+    type: github
+    repos: [openSUSE/backlogger, openSUSE/qem-bot, openSUSE/qem-dashboard]
+    stale_days: 7
+    exclude_drafts: true
+    exclude_labels: [not-ready]
+    links:
+      - label: mine
+        q: author:@me
+      - label: not reviewed by me
+        q: -author:@me -is:draft -reviewed-by:@me
