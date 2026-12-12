@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
+from urllib.parse import parse_qs, quote, urlparse
 
 import pytest
 import requests
@@ -17,6 +18,7 @@ import backlogger
 import entrypoint
 
 DEFAULT_WEBHOOK_URL = "https://example.com/hook"
+FIXED_NOW = datetime(2026, 12, 12, 10, 0, tzinfo=UTC)
 
 
 def make_backlog_data(queries):
@@ -267,6 +269,44 @@ class TestOutput(unittest.TestCase):
         conf.update(kwargs)
         return conf
 
+    @staticmethod
+    def _github_items(specs):
+        now = datetime.now(UTC).replace(tzinfo=None)
+        items = []
+        for index, spec in enumerate(specs, start=1):
+            stamp = (now - timedelta(days=spec.get("age", 10))).strftime(
+                "%Y-%m-%dT%H:%M:%SZ"
+            )
+            item = {
+                "html_url": f"https://github.com/os-autoinst/openQA/pull/{index}",
+                "updated_at": stamp,
+                "created_at": stamp,
+                "labels": [{"name": name} for name in spec.get("labels", [])],
+            }
+            if "draft" in spec:
+                item["draft"] = spec["draft"]
+            items.append(item)
+        return items
+
+    @staticmethod
+    def _search_query(url):
+        return parse_qs(urlparse(url).query)["q"][0]
+
+    @staticmethod
+    def _expected_url(qualifiers):
+        return "https://github.com/search?q=" + quote(qualifiers) + "&type=pullrequests"
+
+    @staticmethod
+    def _stale_date(days):
+        cutoff = datetime.now(UTC) - timedelta(days=days) + timedelta(days=1)
+        return cutoff.strftime("%Y-%m-%d")
+
+    def _github_url(self, conf, now=None):
+        filters = backlogger._github_filters(conf)
+        return backlogger.make_github_search_url(
+            conf["repos"], conf.get("stale_days", 0), filters, now=now
+        )
+
     @patch("backlogger.fetch_github_prs")
     def test_github_fetch_failure_is_reported(self, mock_fetch):
         mock_fetch.side_effect = requests.ConnectionError("github timeout")
@@ -338,6 +378,302 @@ class TestOutput(unittest.TestCase):
         self.assertEqual(rows[0][3], "&#x1F534;")
         self.assertEqual(len(details_md_blocks), 1)
         self.assertIn("Show breakdown for: Stale PRs", details_md_blocks[0])
+
+    def _github_search_q(self, *args, **kwargs):
+        url = backlogger.make_github_search_url(*args, **kwargs)
+        return parse_qs(urlparse(url).query)["q"][0]
+
+    def test_github_search_url_targets_search_pullrequests(self):
+        repos = ["os-autoinst/openQA", "os-autoinst/os-autoinst"]
+        parsed = urlparse(backlogger.make_github_search_url(repos))
+        self.assertEqual(parsed.scheme, "https")
+        self.assertEqual(parsed.netloc, "github.com")
+        self.assertEqual(parsed.path, "/search")
+        self.assertIn("type=pullrequests", parsed.query)
+        q = parse_qs(parsed.query)["q"][0]
+        self.assertTrue(q.startswith("is:pr is:open "))
+        for repo in repos:
+            self.assertEqual(q.split().count(f"repo:{repo}"), 1)
+
+    def test_github_search_url_stale_boundary_includes_cutoff_day(self):
+        now = datetime(2026, 12, 12, 10, 0, tzinfo=UTC)
+        repos = ["os-autoinst/openQA"]
+        self.assertIn("updated:<2026-12-06", self._github_search_q(repos, 7, now=now))
+        self.assertIn(
+            "updated:<2026-12-07",
+            self._github_search_q(repos, 7, now=now + timedelta(days=1)),
+        )
+        self.assertNotIn("updated:", self._github_search_q(repos))
+
+    @patch("backlogger.fetch_github_prs")
+    def test_github_exclude_drafts_drops_drafts(self, mock_fetch):
+        mock_fetch.return_value = self._github_items(
+            [{"draft": True}, {"draft": False}, {}]
+        )
+        conf = self._stale_prs_conf(max=5, exclude_drafts=True)
+        _, issue_count, details_md, query_error = backlogger.check_github_backlog(conf)
+        self.assertIsNone(query_error)
+        self.assertEqual(issue_count, 2)
+        self.assertIn("<strong>2</strong> 🔴", details_md)
+        self.assertIn("<td>2</td>", details_md)
+
+    @patch("backlogger.fetch_github_prs")
+    def test_github_exclude_drafts_counts_open_prs_without_stale_days(self, mock_fetch):
+        mock_fetch.return_value = self._github_items(
+            [{"draft": True}, {"draft": False}, {}]
+        )
+        conf = self._stale_prs_conf(max=5, stale_days=0, exclude_drafts=True)
+        _, issue_count, details_md, _ = backlogger.check_github_backlog(conf)
+        self.assertEqual(issue_count, 2)
+        self.assertIn("<td>2</td>", details_md)
+
+    def test_github_exclude_drafts_url_qualifier(self):
+        url = self._github_url(self._stale_prs_conf(exclude_drafts=True), now=FIXED_NOW)
+        self.assertEqual(
+            url,
+            self._expected_url(
+                "is:pr is:open repo:os-autoinst/openQA updated:<2026-12-06 -is:draft"
+            ),
+        )
+
+    @patch("backlogger.fetch_github_prs")
+    def test_github_only_labels_keeps_any_listed_label(self, mock_fetch):
+        mock_fetch.return_value = self._github_items(
+            [
+                {"labels": ["waiting-on-author"]},
+                {"labels": ["not-ready"]},
+                {"labels": []},
+                {"labels": ["help wanted", "not-ready"]},
+            ]
+        )
+        conf = self._stale_prs_conf(
+            max=5, only_labels=["waiting-on-author", "not-ready"]
+        )
+        _, issue_count, details_md, query_error = backlogger.check_github_backlog(conf)
+        self.assertIsNone(query_error)
+        self.assertEqual(issue_count, 3)
+        self.assertIn("<strong>3</strong> 🔴", details_md)
+
+    def test_github_only_labels_url_uses_one_or_qualifier(self):
+        conf = self._stale_prs_conf(
+            only_labels=["waiting-on-author", "acceptance-tests-needed"]
+        )
+        filters = backlogger._github_filters(conf)
+        url = backlogger.make_github_search_url(
+            conf["repos"], 7, filters, now=FIXED_NOW
+        )
+        self.assertEqual(
+            url,
+            self._expected_url(
+                "is:pr is:open repo:os-autoinst/openQA "
+                "updated:<2026-12-06 "
+                "label:waiting-on-author,acceptance-tests-needed"
+            ),
+        )
+        labels = self._search_query(url).split("label:", 1)[1]
+        self.assertEqual(set(labels.split(",")), filters["only_lower"])
+
+    @patch("backlogger.fetch_github_prs")
+    def test_github_exclude_labels_drops_labelled_items(self, mock_fetch):
+        mock_fetch.return_value = self._github_items(
+            [{"labels": ["not-ready"]}, {"labels": ["help wanted"]}, {"labels": []}]
+        )
+        conf = self._stale_prs_conf(max=5, exclude_labels=["not-ready"])
+        _, issue_count, details_md, query_error = backlogger.check_github_backlog(conf)
+        self.assertIsNone(query_error)
+        self.assertEqual(issue_count, 2)
+        self.assertIn("<strong>2</strong> 🔴", details_md)
+
+    def test_github_exclude_labels_url_qualifier(self):
+        url = self._github_url(
+            self._stale_prs_conf(exclude_labels=["not-ready", "help wanted"]),
+            now=FIXED_NOW,
+        )
+        self.assertEqual(
+            url,
+            self._expected_url(
+                "is:pr is:open repo:os-autoinst/openQA "
+                'updated:<2026-12-06 -label:not-ready -label:"help wanted"'
+            ),
+        )
+
+    @patch("backlogger.fetch_github_prs")
+    def test_github_label_filters_match_case_insensitively(self, mock_fetch):
+        mock_fetch.return_value = self._github_items(
+            [
+                {"labels": ["Waiting-On-Author"]},
+                {"labels": ["NOT-READY"]},
+                {"labels": ["help wanted"]},
+            ]
+        )
+        conf = self._stale_prs_conf(
+            max=5,
+            only_labels=["waiting-on-author"],
+            exclude_labels=["Help Wanted"],
+        )
+        _, issue_count, _, query_error = backlogger.check_github_backlog(conf)
+        self.assertIsNone(query_error)
+        self.assertEqual(issue_count, 1)
+
+    def test_github_label_with_quote_is_escaped_in_url(self):
+        url = self._github_url(
+            self._stale_prs_conf(only_labels=['do not "merge"']), now=FIXED_NOW
+        )
+        self.assertEqual(
+            url,
+            self._expected_url(
+                "is:pr is:open repo:os-autoinst/openQA "
+                'updated:<2026-12-06 label:"do not \\"merge\\""'
+            ),
+        )
+
+    def test_github_label_with_comma_stays_one_value(self):
+        url = self._github_url(
+            self._stale_prs_conf(only_labels=["a,b", "c"]), now=FIXED_NOW
+        )
+        self.assertEqual(
+            url,
+            self._expected_url(
+                "is:pr is:open repo:os-autoinst/openQA "
+                'updated:<2026-12-06 label:"a,b",c'
+            ),
+        )
+
+    @patch("backlogger.fetch_github_prs")
+    def test_github_row_renders_drill_down_links(self, mock_fetch):
+        mock_fetch.return_value = self._github_items([{"draft": False}])
+        conf = self._stale_prs_conf(
+            max=0,
+            exclude_drafts=True,
+            exclude_labels=["not-ready"],
+            links=[
+                {"label": "mine", "q": "author:@me"},
+                {
+                    "label": "not reviewed by me",
+                    "q": "-author:@me -is:draft -reviewed-by:@me -review:approved",
+                },
+            ],
+        )
+        _, rows, _, _ = backlogger.render_table(make_backlog_data([conf]))
+        row_qualifiers = (
+            "is:pr is:open repo:os-autoinst/openQA "
+            f"updated:<{self._stale_date(7)} -is:draft -label:not-ready"
+        )
+        row_url = self._expected_url(row_qualifiers)
+        mine_url = self._expected_url(row_qualifiers + " author:@me")
+        review_url = self._expected_url(
+            row_qualifiers + " -author:@me -is:draft -reviewed-by:@me -review:approved"
+        )
+        self.assertEqual(
+            rows[0][0],
+            f"[Stale PRs]({row_url}) · [mine]({mine_url})"
+            f" · [not reviewed by me]({review_url})",
+        )
+
+    @patch("backlogger.fetch_github_prs")
+    def test_github_row_without_links_is_unchanged(self, mock_fetch):
+        mock_fetch.return_value = []
+        conf = self._stale_prs_conf()
+        _, rows, _, _ = backlogger.render_table(make_backlog_data([conf]))
+        url = self._expected_url(
+            f"is:pr is:open repo:os-autoinst/openQA updated:<{self._stale_date(7)}"
+        )
+        self.assertEqual(rows[0][0], f"[Stale PRs]({url})")
+
+    @patch("backlogger.fetch_github_prs")
+    def test_github_link_validation_rejects_broken_links(self, mock_fetch):
+        mock_fetch.return_value = []
+        is_scope = "must not contain is:, -is:pr or -is:open"
+        cases = [
+            ("empty label", {"label": " ", "q": "author:@me"}, "non-empty label"),
+            ("empty q", {"label": "mine", "q": ""}, "needs a non-empty q"),
+            (
+                "repo qualifier",
+                {"label": "mine", "q": "repo:os-autoinst/openQA"},
+                "must not contain a repo: qualifier",
+            ),
+            (
+                "negated repo qualifier",
+                {"label": "mine", "q": "-repo:os-autoinst/openQA"},
+                "must not contain a repo: qualifier",
+            ),
+            ("bare is qualifier", {"label": "mine", "q": "is:merged"}, is_scope),
+            ("negated is:pr", {"label": "mine", "q": "-is:pr"}, is_scope),
+            ("negated is:open", {"label": "mine", "q": "-is:open"}, is_scope),
+            (
+                "url as q",
+                {"label": "mine", "q": "https://github.com/pulls"},
+                "must be a search query, not a URL",
+            ),
+            ("not a mapping", "author:@me", "label and q mappings"),
+        ]
+        plain_url = self._expected_url(
+            f"is:pr is:open repo:os-autoinst/openQA updated:<{self._stale_date(7)}"
+        )
+        for desc, link, expected in cases:
+            with self.subTest(desc):
+                conf = self._stale_prs_conf(max=0, links=[link])
+                _, rows, _, _ = backlogger.render_table(make_backlog_data([conf]))
+                _, err = self.capsys.readouterr()
+                self.assertIn(expected, err)
+                self.assertEqual(rows[0][0], f"[Stale PRs]({plain_url})")
+                self.assertEqual(rows[0][1], "-")
+
+    @patch("backlogger.fetch_github_prs")
+    def test_github_broken_link_keeps_filtered_row_url(self, mock_fetch):
+        mock_fetch.return_value = []
+        conf = self._stale_prs_conf(
+            max=0, exclude_drafts=True, links=[{"label": "mine", "q": "is:merged"}]
+        )
+        _, rows, _, _ = backlogger.render_table(make_backlog_data([conf]))
+        url = self._expected_url(
+            "is:pr is:open repo:os-autoinst/openQA "
+            f"updated:<{self._stale_date(7)} -is:draft"
+        )
+        self.assertEqual(rows[0][0], f"[Stale PRs]({url})")
+        self.assertEqual(rows[0][1], "-")
+
+    @patch("backlogger.fetch_github_prs")
+    def test_github_link_may_negate_draft(self, mock_fetch):
+        mock_fetch.return_value = []
+        conf = self._stale_prs_conf(
+            max=0, links=[{"label": "mine", "q": "-is:draft author:@me"}]
+        )
+        _, rows, _, _ = backlogger.render_table(make_backlog_data([conf]))
+        _, err = self.capsys.readouterr()
+        self.assertEqual(err, "")
+        self.assertIn(" · [mine](", rows[0][0])
+
+    @patch("backlogger.fetch_github_prs")
+    def test_github_filter_validation_rejects_broken_filters(self, mock_fetch):
+        mock_fetch.return_value = []
+        padded = "must be non-empty label names without padding"
+        cases = [
+            (
+                "labels as string",
+                {"only_labels": "not-ready"},
+                "must be a list of label names",
+            ),
+            ("empty label name", {"exclude_labels": [""]}, padded),
+            ("padded label name", {"only_labels": ["not-ready "]}, padded),
+            (
+                "non-boolean exclude_drafts",
+                {"exclude_drafts": "yes"},
+                "exclude_drafts must be true or false",
+            ),
+        ]
+        plain_url = self._expected_url(
+            f"is:pr is:open repo:os-autoinst/openQA updated:<{self._stale_date(7)}"
+        )
+        for desc, kwargs, expected in cases:
+            with self.subTest(desc):
+                conf = self._stale_prs_conf(max=0, **kwargs)
+                _, rows, _, _ = backlogger.render_table(make_backlog_data([conf]))
+                _, err = self.capsys.readouterr()
+                self.assertIn(expected, err)
+                self.assertEqual(rows[0][0], f"[Stale PRs]({plain_url})")
+                self.assertEqual(rows[0][1], "-")
+                self.assertEqual(rows[0][3], "&#x1F534;")
 
     @unittest.skipUnless(
         shutil.which("gs") and shutil.which("magick"),
