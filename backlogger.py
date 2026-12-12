@@ -71,6 +71,10 @@ QUERY_ERRORS = (
     ValueError,
     AttributeError,
 )
+URL_PATTERN = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://")
+REPO_QUALIFIER_PATTERN = re.compile(r"(?:^|\s)[+-]?repo:")
+BARE_IS_PATTERN = re.compile(r"(?:^|\s)(?:is:\S+|-is:(?:pr|open)\b)")
+PLAIN_LABEL_PATTERN = re.compile(r"[\w./-]+")
 
 
 def http_request(method, url, body, headers, attempts=7):
@@ -238,7 +242,34 @@ def reminder_exists(poo, journals, state):
     return False
 
 
-def make_github_search_url(repos, stale_days=0, now=None):
+def _label_value(name):
+    if PLAIN_LABEL_PATTERN.fullmatch(name):
+        return name
+    return '"' + name.replace('"', '\\"') + '"'
+
+
+def _label_qualifier(name, negate=False):
+    return ("-" if negate else "") + "label:" + _label_value(name)
+
+
+def _github_filter_qualifiers(filters):
+    parts = []
+    if filters.get("exclude_drafts"):
+        parts.append("-is:draft")
+    only = filters.get("only_labels", [])
+    if only:
+        # GitHub ANDs repeated label: qualifiers; one comma-joined value is OR.
+        parts.append("label:" + ",".join(_label_value(name) for name in only))
+    parts += [
+        _label_qualifier(name, negate=True)
+        for name in filters.get("exclude_labels", [])
+    ]
+    return parts
+
+
+def make_github_search_url(
+    repos, stale_days=0, filters=None, extra_qualifiers="", now=None
+):
     from urllib.parse import quote
 
     query_parts = ["is:pr", "is:open"]
@@ -252,6 +283,9 @@ def make_github_search_url(repos, stale_days=0, now=None):
             "%Y-%m-%d"
         )
         query_parts.append(f"updated:<{stale_date}")
+    query_parts.extend(_github_filter_qualifiers(filters or {}))
+    if extra_qualifiers:
+        query_parts.append(extra_qualifiers)
     return (
         "https://github.com/search?q="
         + quote(" ".join(query_parts))
@@ -319,11 +353,115 @@ def record_query_error(title, error):
     return (False, None, f"\n**Error querying backlog {title}**: {detail}\n", detail)
 
 
-def check_github_backlog(conf):
+def _label_names(conf, key):
+    names = conf.get(key, [])
+    if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+        raise TypeError(f"{conf['title']}: {key} must be a list of label names")
+    if not all(name and name == name.strip() for name in names):
+        raise ValueError(
+            f"{conf['title']}: {key} must be non-empty label names without padding"
+        )
+    return names
+
+
+def _github_filters(conf):
+    if not isinstance(conf.get("exclude_drafts", False), bool):
+        raise TypeError(f"{conf['title']}: exclude_drafts must be true or false")
+    only = _label_names(conf, "only_labels")
+    exclude = _label_names(conf, "exclude_labels")
+    return {
+        "exclude_drafts": conf.get("exclude_drafts", False),
+        "only_labels": only,
+        "exclude_labels": exclude,
+        "only_lower": {name.lower() for name in only},
+        "exclude_lower": {name.lower() for name in exclude},
+    }
+
+
+def _item_label_names(item):
+    return {
+        label["name"].lower()
+        for label in item.get("labels") or []
+        if isinstance(label, dict) and label.get("name")
+    }
+
+
+def _matches_github_filters(item, filters):
+    if filters["exclude_drafts"] and item.get("draft"):
+        return False
+    names = _item_label_names(item)
+    if filters["only_lower"] and not names & filters["only_lower"]:
+        return False
+    return not names & filters["exclude_lower"]
+
+
+def _validate_github_link(conf, link):
+    title = conf["title"]
+    if not isinstance(link, dict):
+        raise TypeError(f"{title}: links entries must be label and q mappings")
+    label, query = link.get("label"), link.get("q")
+    if not isinstance(label, str) or not label.strip():
+        raise ValueError(f"{title}: links entries need a non-empty label")
+    if not isinstance(query, str) or not query.strip():
+        raise ValueError(f"{title}: link {label} needs a non-empty q")
+    if URL_PATTERN.match(query):
+        raise ValueError(f"{title}: link {label} q must be a search query, not a URL")
+    if REPO_QUALIFIER_PATTERN.search(query):
+        raise ValueError(f"{title}: link {label} q must not contain a repo: qualifier")
+    if BARE_IS_PATTERN.search(query):
+        raise ValueError(
+            f"{title}: link {label} q must not contain is:, -is:pr or -is:open"
+        )
+
+
+def _github_links(conf):
+    links = conf.get("links", [])
+    if not isinstance(links, list):
+        raise TypeError(f"{conf['title']}: links must be a list of label and q")
+    for link in links:
+        _validate_github_link(conf, link)
+    return links
+
+
+# A github row's filters and links, plus the first validation error: a part
+# that fails is None so the row can render the rest, while the error fails the
+# query row instead of aborting the whole dashboard run.
+def _github_row_config(conf):
+    filters = None
+    try:
+        filters = _github_filters(conf)
+        return filters, _github_links(conf), None
+    except QUERY_ERRORS as error:
+        return filters, None, error
+
+
+def _github_row_cell(conf, row_config):
+    repos, stale_days = conf["repos"], conf.get("stale_days", 0)
+    filters, links, _ = row_config
+    url = make_github_search_url(repos, stale_days, filters)
+    cell = f"[{conf['title']}]({url})"
+    for link in links or []:
+        link_url = make_github_search_url(
+            repos, stale_days, filters, extra_qualifiers=link["q"]
+        )
+        cell += f" · [{link['label']}]({link_url})"
+    return url, cell
+
+
+def check_github_backlog(conf, row_config=None):
     repos = conf["repos"]
     stale_days = conf.get("stale_days", 0)
+    if row_config is None:
+        row_config = _github_row_config(conf)
+    filters, _, config_error = row_config
+    if config_error is not None:
+        raise config_error
 
-    items = fetch_github_prs(repos)
+    items = [
+        item
+        for item in fetch_github_prs(repos)
+        if _matches_github_filters(item, filters)
+    ]
     repo_prs = {repo: [] for repo in repos}
     for item in items:
         parts = item["html_url"].split("/")
@@ -405,10 +543,10 @@ def check_github_backlog(conf):
     return (good, issue_count, details_md, None)
 
 
-def check_backlog(conf):
+def check_backlog(conf, row_config=None):
     try:
         if conf.get("type") == "github":
-            return check_github_backlog(conf)
+            return check_github_backlog(conf, row_config)
         root = json_rest("GET", data["api"] + "?" + conf["query"])
         issue_count = list_issues(conf, root)
         return (limits_ok(conf, issue_count), issue_count, None, None)
@@ -422,18 +560,20 @@ def render_table(data):
     bad_queries = {}
     details_md_blocks = []
     for conf in data["queries"]:
-        good, issue_count, details_md, query_error = check_backlog(conf)
+        row_config = _github_row_config(conf) if conf.get("type") == "github" else None
+        good, issue_count, details_md, query_error = check_backlog(conf, row_config)
         title = conf["title"]
         if conf.get("type") == "github":
-            url = make_github_search_url(conf["repos"], conf.get("stale_days", 0))
+            url, cell = _github_row_cell(conf, row_config)
         else:
             url = data["web"] + "?" + conf["query"]
+            cell = "[" + title + "](" + url + ")"
         limits = "<" + str(conf["max"] + 1) if "max" in conf else ""
         if "min" in conf:
             limits += ", >" + str(conf["min"] - 1)
         rows.append(
             [
-                "[" + title + "](" + url + ")",
+                cell,
                 str(issue_count) if query_error is None else "-",
                 limits,
                 pass_or_fail_dashboard_icons["pass"]
