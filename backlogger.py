@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 import argparse
 import calendar
+import hashlib
 import json
 import os
 import re
 import sys
 from datetime import UTC, datetime, timedelta
 from statistics import mean
+from urllib.parse import urlsplit
 
 import requests
 import yaml
@@ -65,6 +67,9 @@ def initialize_dashboard_markdown_file(data):
 REQUEST_TIMEOUT_SECONDS = 30
 HTTP_ATTEMPTS = 7
 JSON_HEADERS = {"Content-Type": "application/json"}
+CHALLENGE_PATH = "/cdn-cgi/challenge-platform/challenge"
+CHALLENGE_MARKER = "proof-of-work"
+CHALLENGE_ZEROES = "0000"
 _sessions = {}
 QUERY_ERRORS = (
     requests.RequestException,
@@ -97,14 +102,64 @@ def http_session(attempts=HTTP_ATTEMPTS):
     return _sessions[attempts]
 
 
+def challenge_url(page_url):
+    parts = urlsplit(page_url)
+    return f"{parts.scheme}://{parts.netloc}{CHALLENGE_PATH}"
+
+
+def solve_nonce(prefix):
+    """Return the first nonce whose sha256 of prefix plus nonce has the zero prefix.
+
+    Example: solve_nonce("testprefix70042") == 1.
+    """
+    nonce = 0
+    while (
+        not hashlib.sha256(f"{prefix}{nonce}".encode())
+        .hexdigest()
+        .startswith(CHALLENGE_ZEROES)
+    ):
+        nonce += 1
+    return nonce
+
+
+def needs_challenge(response):
+    return response.status_code == 403 and CHALLENGE_MARKER in response.text.lower()
+
+
+def solve_challenge(session, page_url):
+    url = challenge_url(page_url)
+    challenge_response = session.get(url, timeout=REQUEST_TIMEOUT_SECONDS)
+    challenge_response.raise_for_status()
+    challenge = challenge_response.json()
+    nonce = solve_nonce(challenge["r"])
+    response = session.post(
+        url,
+        data=f"{challenge['r']}-{challenge['s']}-{nonce}",
+        headers={"Content-Type": "text/plain"},
+        timeout=REQUEST_TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+
+
 def http_request(method, url, body, headers, attempts=HTTP_ATTEMPTS):
-    return http_session(attempts).request(
+    session = http_session(attempts)
+    response = session.request(
         method,
         url,
         data=body,
         headers=headers,
         timeout=REQUEST_TIMEOUT_SECONDS,
     )
+    if needs_challenge(response):
+        solve_challenge(session, url)
+        response = session.request(
+            method,
+            url,
+            data=body,
+            headers=headers,
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+    return response
 
 
 def json_rest(method, url, rest=None):

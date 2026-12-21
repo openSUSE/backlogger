@@ -1216,6 +1216,81 @@ class TestOutput(unittest.TestCase):
             self.assertFalse(retries.is_retry("GET", 429))
             self.assertFalse(retries.is_retry("GET", 429, has_retry_after=True))
 
+    def test_solve_nonce_matches_challenge_difficulty(self):
+        self.assertEqual(backlogger.solve_nonce("testprefix70042"), 1)
+
+    @patch("backlogger.requests.Session")
+    def test_http_request_solves_proof_of_work_challenge(self, mock_session):
+        session = mock_session.return_value
+        challenge_page = MagicMock(status_code=403, text="<html>proof-of-work</html>")
+        solved_page = MagicMock(status_code=200, text="{}")
+        session.request.side_effect = [challenge_page, solved_page]
+        session.get.return_value.json.return_value = {
+            "r": "testprefix70042",
+            "s": "salt",
+        }
+        headers = {"X-Redmine-API-Key": "secret"}
+        with patch.object(backlogger, "_sessions", {}):
+            response = backlogger.http_request(
+                "GET",
+                "https://progress.opensuse.org/issues.json",
+                body=None,
+                headers=headers,
+            )
+        self.assertIs(response, solved_page)
+        challenge_url = (
+            "https://progress.opensuse.org/cdn-cgi/challenge-platform/challenge"
+        )
+        session.get.assert_called_once_with(
+            challenge_url, timeout=backlogger.REQUEST_TIMEOUT_SECONDS
+        )
+        session.get.return_value.raise_for_status.assert_called_once()
+        session.post.assert_called_once_with(
+            challenge_url,
+            data="testprefix70042-salt-1",
+            headers={"Content-Type": "text/plain"},
+            timeout=backlogger.REQUEST_TIMEOUT_SECONDS,
+        )
+        session.post.return_value.raise_for_status.assert_called_once()
+        self.assertEqual(session.request.call_count, 2)
+        first, second = session.request.call_args_list
+        self.assertEqual(first, second)
+        self.assertEqual(
+            first.args, ("GET", "https://progress.opensuse.org/issues.json")
+        )
+        self.assertEqual(first.kwargs["headers"], headers)
+
+    @patch("backlogger.requests.Session")
+    def test_http_request_ignores_proof_of_work_outside_challenge(self, mock_session):
+        cases = [
+            {
+                "desc": "a 200 JSON body mentioning proof-of-work",
+                "status": 200,
+                "text": '{"description": "proof-of-work"}',
+            },
+            {
+                "desc": "a 403 rejection without the challenge marker",
+                "status": 403,
+                "text": "Forbidden",
+            },
+        ]
+        for case in cases:
+            with self.subTest(case["desc"]):
+                session = mock_session.return_value
+                session.reset_mock()
+                page = MagicMock(status_code=case["status"], text=case["text"])
+                session.request.return_value = page
+                with patch.object(backlogger, "_sessions", {}):
+                    response = backlogger.http_request(
+                        "GET",
+                        "https://example.com/issues.json",
+                        body=None,
+                        headers={},
+                    )
+                self.assertIs(response, page)
+                session.get.assert_not_called()
+                self.assertEqual(session.request.call_count, 1)
+
     def test_check_render(self):
         leaked = (
             "<details>\n<summary>x</summary>\n\n"
