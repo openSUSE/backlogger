@@ -884,6 +884,17 @@ def trigger_webhook(state, bad_queries):
             sys.stderr.write(f"Webhook notification failed: {type(e).__name__}\n")
 
 
+def run_exit_code(all_good, bad_queries, exit_code_requested):
+    # A query that could not be fetched renders wrong counts, so that run fails
+    # on its own; a limit breach is the signal the dashboard exists to report
+    # and therefore only fails when --exit-code is asked for.
+    if has_query_error(bad_queries):
+        return 4
+    if exit_code_requested and not all_good:
+        return 3
+    return 0
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("config", default="queries.yaml", nargs="?")
@@ -893,8 +904,9 @@ if __name__ == "__main__":
     parser.add_argument("--reminder-comment-on-issues", action="store_true")
     parser.add_argument("--exit-code", action="store_true")
     switches = parser.parse_args()
+    all_good = True
+    bad_queries = {}
     try:
-        all_good = True
         with open(switches.config, "r") as config:
             data = yaml.safe_load(config)
             data["reminder-comment-on-issues"] = switches.reminder_comment_on_issues
@@ -912,5 +924,4 @@ if __name__ == "__main__":
                 update_state(carry_pending_recoveries(state, bad_queries))
     except FileNotFoundError:
         sys.exit(f"Configuration file {switches.config} not found")
-    if switches.exit_code and not all_good:
-        sys.exit(3)
+    sys.exit(run_exit_code(all_good, bad_queries, switches.exit_code))
