@@ -26,7 +26,7 @@ Additional arguments affecting the behavior of the script:
 
 `--reminder-comment-on-issues` can be added here to enable automatic reminder comments. This is **not** enabled by default because it's designed to be used in scheduled runs. Manual execution and previews of changed queries are not expected to have side-effects.
 
-`--exit-code` can be added to also emit return code 3 if any of the configured queries is not within its limit. In the default markdown output a query that could not be fetched exits with 4 regardless of `--exit-code`, so a run with missing counts fails instead of looking green; `--output influxdb` aborts on such a query instead. GitHub skips the following steps of a failed job, so a workflow that should still publish the rendered page needs `if: always()` on its deploy step.
+`--exit-code` can be added to also emit return code 3 if any of the configured queries is not within its limit. A query that could not be fetched exits with 4 regardless of `--exit-code`: markdown renders an error row, while InfluxDB output records the error on stderr and omits the failed query's lines, or all lines when the issue statuses fetch fails. GitHub skips the following steps of a failed job, so a workflow that should still publish the rendered page needs `if: always()` on its deploy step.
 
 ## folder
 

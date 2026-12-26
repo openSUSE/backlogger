@@ -724,70 +724,87 @@ def _today_nanoseconds():
     return int((dt - epoch).total_seconds() * 1000000000)
 
 
+def _influxdb_query_lines(data, conf, status_ids):
+    root = json_rest("GET", data["api"] + "?" + conf["query"] + "&limit=100")
+    list_issues(conf, root)
+    output = []
+    status_names = []
+    result = {}
+    for issue in root["issues"]:
+        status = issue["status"]["name"]
+        if status not in status_names:
+            status_names.append(status)
+            result[status] = {"leadTime": [], "cycleTime": []}
+
+        start = datetime.fromisoformat(issue["created_on"]).replace(tzinfo=None)
+        end = datetime.fromisoformat(issue["updated_on"]).replace(tzinfo=None)
+        result[status]["leadTime"].append((end - start).total_seconds())
+        if status == "Resolved":
+            result[status]["cycleTime"].append(cycle_time(issue, status_ids))
+    for status in status_names:
+        times = result[status]
+        count = len(times["leadTime"])
+        if status == "Resolved":
+            measure = "leadTime"
+            extra = ",leadTime={leadTime},cycleTime={cycleTime},leadTimeSum={leadTimeSum},cycleTimeSum={cycleTimeSum}".format(
+                leadTime=escape_telegraf_str(
+                    mean(times["leadTime"]) / 3600, "field value"
+                ),
+                cycleTime=escape_telegraf_str(
+                    mean(times["cycleTime"]) / 3600, "field value"
+                ),
+                leadTimeSum=escape_telegraf_str(
+                    sum(times["leadTime"]) / 3600, "field value"
+                ),
+                cycleTimeSum=escape_telegraf_str(
+                    sum(times["cycleTime"]) / 3600, "field value"
+                ),
+            )
+        else:
+            measure = "slo"
+            extra = ""
+        output.append(
+            '{measure},team="{team}",status="{status}",title="{title}" count={count}{extra}'.format(
+                measure=escape_telegraf_str(measure, "measurement"),
+                team=escape_telegraf_str(data["team"], "tag value"),
+                status=escape_telegraf_str(status, "tag value"),
+                title=escape_telegraf_str(conf["title"], "tag value"),
+                count=escape_telegraf_str(count, "field value"),
+                extra=extra,
+            )
+        )
+        if status == "Resolved":
+            output[-1] += " " + str(_today_nanoseconds())
+    return output
+
+
 def render_influxdb(data):
     output = []
-
-    statuses = json_rest(
-        "GET",
-        remove_project_part_from_url(data["api"]).replace("issues", "issue_statuses"),
-    )
-    status_ids = {}
-    for status in statuses["issue_statuses"]:
-        status_ids[status["name"]] = status["id"]
+    bad_queries = {}
+    try:
+        statuses = json_rest(
+            "GET",
+            remove_project_part_from_url(data["api"]).replace(
+                "issues", "issue_statuses"
+            ),
+        )
+        status_ids = {}
+        for status in statuses["issue_statuses"]:
+            status_ids[status["name"]] = status["id"]
+    except QUERY_ERRORS as error:
+        _, _, _, detail = record_query_error("Issue statuses", error)
+        bad_queries["Issue statuses"] = {"issue_count": None, "error": detail}
+        return output, bad_queries
 
     for conf in data["queries"]:
         if conf.get("type") == "github":
             continue
-        root = json_rest("GET", data["api"] + "?" + conf["query"] + "&limit=100")
-        list_issues(conf, root)
-        status_names = []
-        result = {}
-        for issue in root["issues"]:
-            status = issue["status"]["name"]
-            if status not in status_names:
-                status_names.append(status)
-                result[status] = {"leadTime": [], "cycleTime": []}
-
-            start = datetime.fromisoformat(issue["created_on"]).replace(tzinfo=None)
-            end = datetime.fromisoformat(issue["updated_on"]).replace(tzinfo=None)
-            result[status]["leadTime"].append((end - start).total_seconds())
-            if status == "Resolved":
-                result[status]["cycleTime"].append(cycle_time(issue, status_ids))
-        for status in status_names:
-            times = result[status]
-            count = len(times["leadTime"])
-            if status == "Resolved":
-                measure = "leadTime"
-                extra = ",leadTime={leadTime},cycleTime={cycleTime},leadTimeSum={leadTimeSum},cycleTimeSum={cycleTimeSum}".format(
-                    leadTime=escape_telegraf_str(
-                        mean(times["leadTime"]) / 3600, "field value"
-                    ),
-                    cycleTime=escape_telegraf_str(
-                        mean(times["cycleTime"]) / 3600, "field value"
-                    ),
-                    leadTimeSum=escape_telegraf_str(
-                        sum(times["leadTime"]) / 3600, "field value"
-                    ),
-                    cycleTimeSum=escape_telegraf_str(
-                        sum(times["cycleTime"]) / 3600, "field value"
-                    ),
-                )
-            else:
-                measure = "slo"
-                extra = ""
-            output.append(
-                '{measure},team="{team}",status="{status}",title="{title}" count={count}{extra}'.format(
-                    measure=escape_telegraf_str(measure, "measurement"),
-                    team=escape_telegraf_str(data["team"], "tag value"),
-                    status=escape_telegraf_str(status, "tag value"),
-                    title=escape_telegraf_str(conf["title"], "tag value"),
-                    count=escape_telegraf_str(count, "field value"),
-                    extra=extra,
-                )
-            )
-            if status == "Resolved":
-                output[-1] += " " + str(_today_nanoseconds())
-    return output
+        try:
+            output.extend(_influxdb_query_lines(data, conf, status_ids))
+        except QUERY_ERRORS as error:
+            _, _, _, detail = record_query_error(conf["title"], error)
+            bad_queries[conf["title"]] = {"issue_count": None, "error": detail}
+    return output, bad_queries
 
 
 def escape_telegraf_str(value_to_escape, element):
@@ -911,7 +928,8 @@ if __name__ == "__main__":
             data = yaml.safe_load(config)
             data["reminder-comment-on-issues"] = switches.reminder_comment_on_issues
             if switches.output == "influxdb":
-                print("\n".join(line for line in render_influxdb(data)))
+                lines, bad_queries = render_influxdb(data)
+                print("\n".join(line for line in lines))
             else:
                 initialize_dashboard_markdown_file(data)
                 all_good, rows, bad_queries, details_md_blocks = render_table(data)
