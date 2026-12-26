@@ -4,8 +4,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from unittest.mock import MagicMock, patch
 from urllib.parse import parse_qs, quote, urlparse
 
@@ -1114,6 +1116,68 @@ class TestOutput(unittest.TestCase):
         msg = json.loads(mock_http_request.call_args.kwargs["body"])["msg"]
         self.assertIn("Workable Backlog", msg)
         self.assertNotIn("Failing Query", msg)
+
+    def test_query_error_exits_4_without_exit_code_flag(self):
+        bad_queries = {"Backlog": {"issue_count": None, "error": "HTTPError 403"}}
+        for requested in (False, True):
+            with self.subTest(exit_code_requested=requested):
+                self.assertEqual(
+                    backlogger.run_exit_code(False, bad_queries, requested), 4
+                )
+
+    def test_limit_breach_exits_3_only_with_exit_code_flag(self):
+        bad_queries = {"Backlog": {"issue_count": 5, "limits": "<1"}}
+        self.assertEqual(backlogger.run_exit_code(False, bad_queries, False), 0)
+        self.assertEqual(backlogger.run_exit_code(False, bad_queries, True), 3)
+
+    def test_all_queries_within_limits_exit_0(self):
+        self.assertEqual(backlogger.run_exit_code(True, {}, False), 0)
+        self.assertEqual(backlogger.run_exit_code(True, {}, True), 0)
+
+    def test_query_error_fails_the_script_but_keeps_the_dashboard(self):
+        class Forbidden(BaseHTTPRequestHandler):
+            def do_GET(self):
+                self.send_error(403)
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Forbidden)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{server.server_port}"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config = os.path.join(tmpdir, "queries.yaml")
+            with open(config, "w") as f:
+                f.write(
+                    f"api: {base}/issues.json\n"
+                    f"web: {base}/issues\n"
+                    "team: QE Tools\n"
+                    f"url: {base}\n"
+                    "queries:\n"
+                    "  - title: Combined Backlog\n"
+                    "    query: query_id=230\n"
+                    "    max: 100\n"
+                )
+            res = subprocess.run(
+                [
+                    sys.executable,
+                    os.path.join(os.path.dirname(__file__), "..", "backlogger.py"),
+                    config,
+                ],
+                cwd=tmpdir,
+                capture_output=True,
+                text=True,
+                check=False,
+                env={"PATH": os.environ.get("PATH", ""), "REDMINE_API_KEY": "secret"},
+            )
+            self.assertEqual(res.returncode, 4)
+            self.assertIn(
+                "Error querying backlog Combined Backlog: HTTPError 403", res.stderr
+            )
+            with open(os.path.join(tmpdir, "index.md")) as f:
+                self.assertIn("|-|<101|", f.read())
 
     def test_carry_pending_recoveries_preserves_unannounced_fixed_queries(self):
         state = {
