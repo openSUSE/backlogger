@@ -131,14 +131,16 @@ class TestOutput(unittest.TestCase):
                 }
             },
         ]
+        lines, bad_queries = backlogger.render_influxdb(backlogger.data)
         self.assertEqual(
-            backlogger.render_influxdb(backlogger.data),
+            lines,
             [
                 'slo,team="Awesome\\ Team",status="In\\ Progress",title="Workable\\ Backlog" count=2',
                 'slo,team="Awesome\\ Team",status="Feedback",title="Workable\\ Backlog" count=1',
                 'leadTime,team="Awesome\\ Team",status="Resolved",title="Workable\\ Backlog" count=2,leadTime=275.6273611111111,cycleTime=48.0,leadTimeSum=551.2547222222222,cycleTimeSum=96.0 23',
             ],
         )
+        self.assertEqual(bad_queries, {})
 
     def test_markdown(self):
         scenarios = [
@@ -1117,6 +1119,65 @@ class TestOutput(unittest.TestCase):
         self.assertIn("Workable Backlog", msg)
         self.assertNotIn("Failing Query", msg)
 
+    @patch("backlogger.json_rest")
+    def test_influxdb_query_error_is_recorded_and_other_queries_continue(
+        self, mock_json_rest
+    ):
+        test_data = make_backlog_data(
+            [
+                {"title": "Failing Query", "query": "query_id=1"},
+                {"title": "Working Query", "query": "query_id=2"},
+                {"title": "GitHub PRs", "type": "github", "repos": []},
+            ]
+        )
+        mock_json_rest.side_effect = [
+            {"issue_statuses": []},
+            requests.HTTPError("403", response=MagicMock(status_code=403)),
+            {
+                "issues": [
+                    {
+                        "id": 1,
+                        "status": {"name": "Feedback"},
+                        "created_on": "2022-12-06T00:00:00Z",
+                        "updated_on": "2022-12-14T00:00:00Z",
+                    },
+                ],
+                "total_count": 1,
+            },
+        ]
+        lines, bad_queries = backlogger.render_influxdb(test_data)
+        _, err = self.capsys.readouterr()
+        self.assertEqual(
+            lines,
+            [
+                'slo,team="Awesome\\ Team",status="Feedback",title="Working\\ Query" count=1',
+            ],
+        )
+        self.assertEqual(
+            bad_queries,
+            {
+                "Failing Query": {
+                    "issue_count": None,
+                    "error": "HTTPError 403",
+                }
+            },
+        )
+        self.assertEqual(err, "Error querying backlog Failing Query: HTTPError 403\n")
+
+    @patch("backlogger.json_rest")
+    def test_influxdb_statuses_error_is_recorded(self, mock_json_rest):
+        mock_json_rest.side_effect = requests.HTTPError(
+            "403", response=MagicMock(status_code=403)
+        )
+        lines, bad_queries = backlogger.render_influxdb(backlogger.data)
+        _, err = self.capsys.readouterr()
+        self.assertEqual(lines, [])
+        self.assertEqual(
+            bad_queries,
+            {"Issue statuses": {"issue_count": None, "error": "HTTPError 403"}},
+        )
+        self.assertEqual(err, "Error querying backlog Issue statuses: HTTPError 403\n")
+
     def test_query_error_exits_4_without_exit_code_flag(self):
         bad_queries = {"Backlog": {"issue_count": None, "error": "HTTPError 403"}}
         for requested in (False, True):
@@ -1147,37 +1208,62 @@ class TestOutput(unittest.TestCase):
         self.addCleanup(server.shutdown)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         base = f"http://127.0.0.1:{server.server_port}"
-        with tempfile.TemporaryDirectory() as tmpdir:
-            config = os.path.join(tmpdir, "queries.yaml")
-            with open(config, "w") as f:
-                f.write(
-                    f"api: {base}/issues.json\n"
-                    f"web: {base}/issues\n"
-                    "team: QE Tools\n"
-                    f"url: {base}\n"
-                    "queries:\n"
-                    "  - title: Combined Backlog\n"
-                    "    query: query_id=230\n"
-                    "    max: 100\n"
+        cases = [
+            {
+                "desc": "markdown renders the error row and exits 4",
+                "args": [],
+                "title": "Combined Backlog",
+                "index": "|-|<101|",
+            },
+            {
+                "desc": "influxdb records the error and exits 4 without a traceback",
+                "args": ["--output=influxdb"],
+                "title": "Issue statuses",
+                "index": None,
+            },
+        ]
+        for case in cases:
+            with (
+                self.subTest(case["desc"]),
+                tempfile.TemporaryDirectory() as tmpdir,
+            ):
+                config = os.path.join(tmpdir, "queries.yaml")
+                with open(config, "w") as f:
+                    f.write(
+                        f"api: {base}/issues.json\n"
+                        f"web: {base}/issues\n"
+                        "team: QE Tools\n"
+                        f"url: {base}\n"
+                        "queries:\n"
+                        "  - title: Combined Backlog\n"
+                        "    query: query_id=230\n"
+                        "    max: 100\n"
+                    )
+                res = subprocess.run(
+                    [
+                        sys.executable,
+                        os.path.join(os.path.dirname(__file__), "..", "backlogger.py"),
+                        config,
+                        *case["args"],
+                    ],
+                    cwd=tmpdir,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    env={
+                        "PATH": os.environ.get("PATH", ""),
+                        "REDMINE_API_KEY": "secret",
+                    },
                 )
-            res = subprocess.run(
-                [
-                    sys.executable,
-                    os.path.join(os.path.dirname(__file__), "..", "backlogger.py"),
-                    config,
-                ],
-                cwd=tmpdir,
-                capture_output=True,
-                text=True,
-                check=False,
-                env={"PATH": os.environ.get("PATH", ""), "REDMINE_API_KEY": "secret"},
-            )
-            self.assertEqual(res.returncode, 4)
-            self.assertIn(
-                "Error querying backlog Combined Backlog: HTTPError 403", res.stderr
-            )
-            with open(os.path.join(tmpdir, "index.md")) as f:
-                self.assertIn("|-|<101|", f.read())
+                self.assertEqual(res.returncode, 4)
+                self.assertIn(
+                    f"Error querying backlog {case['title']}: HTTPError 403",
+                    res.stderr,
+                )
+                self.assertNotIn("Traceback", res.stderr)
+                if case["index"]:
+                    with open(os.path.join(tmpdir, "index.md")) as f:
+                        self.assertIn(case["index"], f.read())
 
     def test_carry_pending_recoveries_preserves_unannounced_fixed_queries(self):
         state = {
